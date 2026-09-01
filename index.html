@@ -4,6 +4,7 @@
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <title>Cable Supply Chain — Competitor Intelligence</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
 :root{
   --bg:#FFFFFF; --panel:#FFFFFF; --panel-2:#F1F5FA; --raise:#FFFFFF;
@@ -206,6 +207,11 @@ text{font-family:var(--mono);fill:var(--ink-2)}
         <option value="all">All companies</option>
       </select>
       <button class="btn" id="resetBtn" title="Reset filters &amp; view">Reset</button>
+      <button class="btn" id="loadBtn" title="Load supply records from an Excel file">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+        Load Excel
+      </button>
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" style="display:none"/>
     </div>
   </div>
   <div style="margin-top:8px" class="src-name" id="srcName"></div>
@@ -1656,6 +1662,168 @@ function toast(msg,kind){const t=document.getElementById("toast");
 
 /* ---- resize ---- */
 let rz;window.addEventListener("resize",()=>{clearTimeout(rz);rz=setTimeout(()=>{renderBar();renderGantt();},180);});
+
+/* ===================== EXCEL LOADING ===================== */
+/* Map any reasonable header spelling to a canonical field name.
+   Normalisation strips case, spaces, underscores, punctuation:
+   "Volume Value" / "volume_value" / "volumeValue" all collapse to "volumevalue". */
+const HEADER_ALIASES = {
+  conductor:"conductor", metal:"conductor",
+  manufacturer:"manufacturer", maker:"manufacturer", buyer:"manufacturer", company:"manufacturer",
+  makerloc:"makerLoc", makerlocation:"makerLoc",
+  material:"material",
+  project:"project",
+  description:"description", desc:"description", notes:"description",
+  supplier:"supplier", vendor:"supplier",
+  supplierloc:"supplierLoc", supplierlocation:"supplierLoc",
+  businessyears:"businessYears", relationship:"businessYears",
+  lta:"lta", longterm:"lta",
+  contracttext:"contractText", contract:"contractText",
+  volumetext:"volumeText",
+  source:"source", url:"source", link:"source",
+  volumevalue:"volumeValue", volume:"volumeValue", kmt:"volumeValue", value:"volumeValue",
+  volumekind:"volumeKind", kind:"volumeKind",
+  volumelabel:"volumeLabel", label:"volumeLabel",
+  yearstart:"yearStart", start:"yearStart", startyear:"yearStart",
+  yearend:"yearEnd", end:"yearEnd", endyear:"yearEnd",
+  ongoing:"ongoing", rolling:"ongoing", evergreen:"ongoing",
+  milestone:"milestone",
+  points:"points", sites:"points", locations:"points", coordinates:"points"
+};
+const normHeader = h => String(h==null?"":h).toLowerCase().replace(/[^a-z0-9]/g,"");
+const KINDS = ["peryear","range","single","total","undisclosed"];
+
+function numOr(v){ if(v===""||v==null) return null; const n=Number(String(v).replace(/,/g,"").trim()); return Number.isFinite(n)?n:null; }
+function boolYes(v){ return /^(y|yes|true|1|✓|x)$/i.test(String(v==null?"":v).trim()); }
+function normConductor(v){ const s=String(v==null?"":v).trim();
+  if(/copper|^cu$/i.test(s)) return "Copper";
+  if(/alumin|^al$/i.test(s)) return "Aluminum";   // covers Aluminium / Aluminum
+  return s; }
+function trimNum(n){ return (Math.round(n*100)/100).toString(); }
+
+/* "Name:lat,lon; Name:lat,lon" -> [{name,lat,lon},...]  (returns {points, bad:[...]}) */
+function parsePoints(str){
+  const points=[], bad=[];
+  String(str==null?"":str).split(/[;\n]/).forEach(tok=>{
+    tok=tok.trim(); if(!tok) return;
+    const m=tok.match(/^(.+?):\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if(!m){ bad.push(tok); return; }
+    points.push({name:m[1].trim(), lat:+m[2], lon:+m[3]});
+  });
+  return {points, bad};
+}
+
+/* one spreadsheet row (object keyed by canonical field) -> a record, or null to skip */
+function rowToRecord(o, warn){
+  const get = k => { const v=o[k]; return v==null?"":(typeof v==="string"?v.trim():v); };
+  const manufacturer=String(get("manufacturer")), supplier=String(get("supplier"));
+  const conductor=normConductor(get("conductor"));
+  // skip blank rows
+  if(!manufacturer && !supplier && !conductor) return null;
+
+  // volume
+  const vValue = numOr(get("volumeValue"));
+  let vKind = String(get("volumeKind")).toLowerCase().replace(/[^a-z]/g,"");
+  if(!KINDS.includes(vKind)) vKind = (vValue==null ? "undisclosed" : "single");
+  let vLabel = String(get("volumeLabel"));
+  if(!vLabel) vLabel = (vValue==null ? "Not disclosed" : `${trimNum(vValue)} KMT/yr`);
+
+  // years (blank start => no timeline entry)
+  const yStart=numOr(get("yearStart"));
+  let years=null;
+  if(yStart!=null){
+    const yEnd=numOr(get("yearEnd"));
+    years={start:yStart, end:(yEnd!=null?yEnd:yStart),
+           ongoing:boolYes(get("ongoing")), milestone:boolYes(get("milestone"))};
+  }
+
+  // points
+  const {points,bad}=parsePoints(get("points"));
+  if(bad.length) warn.push(`Couldn't read coordinate${bad.length>1?"s":""} "${bad.join('", "')}" for ${manufacturer||supplier||"a row"} — expected Name:lat,lon`);
+
+  return {
+    conductor, manufacturer,
+    makerLoc:String(get("makerLoc")),
+    material:String(get("material")),
+    project:String(get("project")),
+    description:String(get("description")),
+    supplier,
+    supplierLoc:String(get("supplierLoc")),
+    businessYears:String(get("businessYears")),
+    lta:String(get("lta")),
+    contractText:String(get("contractText")),
+    volumeText:String(get("volumeText")),
+    source:String(get("source")),
+    volume:{value:vValue, label:vLabel, kind:vKind},
+    years,
+    points
+  };
+}
+
+function recordsFromWorkbook(wb){
+  // prefer a sheet named "Records", else the first non-doc sheet
+  let name = wb.SheetNames.find(n=>/^records$/i.test(n))
+          || wb.SheetNames.find(n=>!/how to use|readme|instructions|legend/i.test(n))
+          || wb.SheetNames[0];
+  const ws = wb.Sheets[name];
+  const rows = XLSX.utils.sheet_to_json(ws, {header:1, blankrows:false, defval:""});
+  if(!rows.length) throw new Error("The sheet is empty.");
+  const headerRow = rows[0].map(normHeader);
+  const cols = headerRow.map(h => HEADER_ALIASES[h] || null);
+  if(!cols.includes("manufacturer") && !cols.includes("supplier"))
+    throw new Error("No recognisable columns found. Expected headers like conductor, manufacturer, supplier…");
+
+  const warn=[], out=[];
+  for(let i=1;i<rows.length;i++){
+    const raw=rows[i]; const o={};
+    cols.forEach((c,j)=>{ if(c) o[c]=raw[j]; });
+    const rec=rowToRecord(o, warn);
+    if(rec) out.push(rec);
+  }
+  return {records:out, warnings:warn, sheetName:name};
+}
+
+function applyRecords(records, srcName){
+  RECORDS = records;
+  FILTER="all"; COMPANY="all"; selectedKey=null; VIEW={s:1,tx:0,ty:0};
+  [...document.getElementById("seg").children].forEach(c=>c.dataset.on=c.dataset.k==="all"?"1":"0");
+  setSource(srcName);
+  populateCompanies();
+  renderAll();
+}
+
+function handleFile(file){
+  if(typeof XLSX==="undefined"){
+    toast("Excel reader failed to load — check your internet connection","err"); return;
+  }
+  const reader=new FileReader();
+  reader.onerror=()=>toast("Couldn't read that file","err");
+  reader.onload=e=>{
+    try{
+      const wb=XLSX.read(new Uint8Array(e.target.result), {type:"array"});
+      const {records,warnings,sheetName}=recordsFromWorkbook(wb);
+      if(!records.length){ toast("No data rows found in the file","err"); return; }
+      applyRecords(records, file.name);
+      if(warnings.length){
+        console.warn("Load warnings:\n"+warnings.join("\n"));
+        toast(`Loaded ${records.length} records · ${warnings.length} warning${warnings.length>1?"s":""} (see console)`,"");
+      }else{
+        toast(`Loaded ${records.length} records from "${sheetName}"`,"ok");
+      }
+    }catch(err){
+      console.error(err);
+      toast("Could not load file: "+err.message,"err");
+    }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+document.getElementById("loadBtn").onclick=()=>document.getElementById("fileInput").click();
+document.getElementById("fileInput").addEventListener("change",e=>{
+  const f=e.target.files&&e.target.files[0];
+  if(f) handleFile(f);
+  e.target.value="";   // allow re-loading the same file name
+});
 
 /* ---- go ---- */
 setSource(SAMPLE_NAME);
