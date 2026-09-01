@@ -1292,8 +1292,8 @@ function poss(name){ name=String(name||""); return /s$/i.test(name)?name+"'":nam
 function chainSection(r){
   const pts=r.points||[];
   const names=pts.map(p=>p.name);
-  const dest=MAKER_LOC[r.manufacturer];
-  const destName=MAKER_PLANT[r.manufacturer]||`${r.manufacturer} (plant location n/a)`;
+  const dest = r.makerPoint ? [r.makerPoint.lon, r.makerPoint.lat] : null;
+  const destName = makerDestName(r);
   // origin headline + distance
   const fromLabel = pts.length>1 ? `${pts.length} sites (${names.join(", ")})`
                    : pts.length===1 ? names[0]
@@ -1362,8 +1362,8 @@ function buildFlows(){
   const dests=new Map();
   let flows="";
   filtered().forEach(r=>{
-    const d=MAKER_LOC[r.manufacturer]; if(!d) return;
-    const [dlon,dlat]=d, [dx,dy]=proj(dlon,dlat);
+    const mp=r.makerPoint; if(!mp) return;
+    const dlon=mp.lon, dlat=mp.lat, [dx,dy]=proj(dlon,dlat);
     const dkey=dlon.toFixed(2)+","+dlat.toFixed(2);
     if(!dests.has(dkey)) dests.set(dkey,{lon:dlon,lat:dlat,makers:new Set(),records:[]});
     const dest=dests.get(dkey); dest.makers.add(r.manufacturer); dest.records.push(r);
@@ -1701,14 +1701,23 @@ function normConductor(v){ const s=String(v==null?"":v).trim();
   return s; }
 function trimNum(n){ return (Math.round(n*100)/100).toString(); }
 
-/* "Name:lat,lon; Name:lat,lon" -> [{name,lat,lon},...]  (returns {points, bad:[...]}) */
+/* Points column accepts, separated by ";":
+     "Name:lat,lon"   -> explicit coordinates
+     "Name"           -> geocoded later from the name
+   returns {points, bad}. Points needing geocoding have lat/lon = null. */
 function parsePoints(str){
   const points=[], bad=[];
   String(str==null?"":str).split(/[;\n]/).forEach(tok=>{
     tok=tok.trim(); if(!tok) return;
-    const m=tok.match(/^(.+?):\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
-    if(!m){ bad.push(tok); return; }
-    points.push({name:m[1].trim(), lat:+m[2], lon:+m[3]});
+    const ci=tok.indexOf(":");
+    if(ci>=0){
+      const name=tok.slice(0,ci).trim();
+      const rest=tok.slice(ci+1).trim();
+      const cm=rest.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+      if(cm){ points.push({name, lat:+cm[1], lon:+cm[2]}); return; }
+      if(name){ points.push({name, lat:null, lon:null}); bad.push(tok); return; } // bad coords -> geocode by name
+    }
+    points.push({name:tok, lat:null, lon:null}); // plain name -> geocode
   });
   return {points, bad};
 }
@@ -1739,7 +1748,7 @@ function rowToRecord(o, warn){
 
   // points
   const {points,bad}=parsePoints(get("points"));
-  if(bad.length) warn.push(`Couldn't read coordinate${bad.length>1?"s":""} "${bad.join('", "')}" for ${manufacturer||supplier||"a row"} — expected Name:lat,lon`);
+  if(bad.length) warn.push(`Coordinates weren't readable for "${bad.join('", "')}" (${manufacturer||supplier||"a row"}) — looked the place up by name instead`);
 
   return {
     conductor, manufacturer,
@@ -1792,29 +1801,147 @@ function applyRecords(records, srcName){
   renderAll();
 }
 
+/* ---------- geocoding (fills in missing coordinates from place names) ---------- */
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+const GEO_MEM = new Map();               // session cache: query -> {lat,lon}|null
+function geoCacheGet(q){
+  if(GEO_MEM.has(q)) return GEO_MEM.get(q);
+  try{ const s=localStorage.getItem("geo:"+q); if(s!=null){ const v=JSON.parse(s); GEO_MEM.set(q,v); return v; } }catch(_){}
+  return undefined;
+}
+function geoCacheSet(q,v){ GEO_MEM.set(q,v); try{ localStorage.setItem("geo:"+q, JSON.stringify(v)); }catch(_){} }
+
+/* derive a country-ish hint and a short name from a messy "supplier location" string */
+function locHint(loc){
+  let s=String(loc||"").split("(")[0].split(";")[0].trim();
+  if(s.includes(",")){ const p=s.split(",").map(x=>x.trim()).filter(Boolean); s=p[p.length-1]; }
+  return s;
+}
+function locName(loc){ return String(loc||"").split("(")[0].split(";")[0].split(",")[0].trim(); }
+/* clean the makerLoc field into a geocodable string: "France&Global" -> "France" */
+function makerLocQuery(loc){ return String(loc||"").split(/[&(;]/)[0].trim(); }
+/* human-readable destination label for the supply-chain panel */
+function makerDestName(r){
+  const loc=makerLocQuery(r.makerLoc);
+  if(loc) return `${r.manufacturer} (${loc})`;
+  if(typeof MAKER_PLANT!=="undefined" && MAKER_PLANT[r.manufacturer]) return MAKER_PLANT[r.manufacturer];
+  return r.manufacturer || "manufacturer";
+}
+/* build the best geocoder query for a place name, using supplierLoc as a hint */
+function geoQuery(name, supplierLoc){
+  name=String(name||"").trim();
+  const hint=locHint(supplierLoc);
+  if(hint && name.toLowerCase().indexOf(hint.toLowerCase())<0) return name+", "+hint;
+  return name;
+}
+
+/* look up a list of query strings via /api/geocode, cached + paced. -> Map(q -> {lat,lon}|null) */
+async function geocodeQueries(queries){
+  const out=new Map(), todo=[];
+  queries.forEach(q=>{ const c=geoCacheGet(q); if(c!==undefined) out.set(q,c); else todo.push(q); });
+  if(!todo.length) return out;
+  for(let i=0;i<todo.length;i++){
+    const q=todo[i];
+    toast(`Locating places… ${i+1}/${todo.length}`,"");
+    try{
+      const r=await fetch("/api/geocode?q="+encodeURIComponent(q));
+      if(!r.ok) throw new Error("status "+r.status);
+      const j=await r.json();
+      const v=(j && j.lat!=null)?{lat:+j.lat,lon:+j.lon}:null;
+      out.set(q,v); geoCacheSet(q,v);
+    }catch(err){
+      console.warn("Geocoding unavailable:",err.message);
+      out.set(q,null);
+      for(let k=i+1;k<todo.length;k++) out.set(todo[k],null); // stop hammering a dead endpoint
+      out._down=true; break;
+    }
+    if(i<todo.length-1) await sleep(1100);  // ~1 request/second (Nominatim policy)
+  }
+  return out;
+}
+
+/* fill missing coordinates on records in place:
+     - supplier pins: from the points column, else geocoded supplierLoc
+     - maker destination (r.makerPoint): geocoded makerLoc (spreadsheet wins),
+       falling back to the built-in MAKER_LOC table for known makers.
+   -> {filled, failed, down} */
+async function geocodeRecords(records, warnings){
+  const supNeed=[];   // supplier point objects needing coordinates
+  const makNeed=[];   // {rec, q} maker locations to geocode
+  records.forEach(r=>{
+    (r.points||[]).forEach(p=>{ if(p.lat==null||p.lon==null){ p._q=geoQuery(p.name,r.supplierLoc); supNeed.push(p); } });
+    if((!r.points||!r.points.length) && r.supplierLoc){        // no points at all -> try the supplier location
+      const nm=locName(r.supplierLoc);
+      if(nm){ const p={name:nm,lat:null,lon:null,_q:geoQuery(nm,r.supplierLoc)}; r.points=[p]; supNeed.push(p); }
+    }
+    const mq=makerLocQuery(r.makerLoc);                        // maker location from the spreadsheet
+    if(mq){ r._mq=mq; makNeed.push(r); }
+  });
+
+  const allQ=[...new Set([...supNeed.map(p=>p._q), ...makNeed.map(r=>r._mq)])];
+  const coords = allQ.length ? await geocodeQueries(allQ) : new Map();
+
+  // apply supplier coordinates; keep only pins we could place
+  let filled=0, failed=0;
+  records.forEach(r=>{
+    const kept=[];
+    (r.points||[]).forEach(p=>{
+      if(p.lat!=null && p.lon!=null){ kept.push({name:p.name,lat:p.lat,lon:p.lon}); return; }
+      const c=coords.get(p._q);
+      if(c && c.lat!=null){ filled++; kept.push({name:p.name,lat:c.lat,lon:c.lon}); }
+      else failed++;   // couldn't locate -> drop this pin (record still shows on the charts)
+    });
+    r.points=kept;
+
+    // maker destination: spreadsheet makerLoc wins; else built-in table for known makers
+    r.makerPoint=null;
+    if(r._mq){ const c=coords.get(r._mq); if(c && c.lat!=null) r.makerPoint={lat:c.lat,lon:c.lon}; }
+    if(!r.makerPoint){ const b=MAKER_LOC[r.manufacturer]; if(b) r.makerPoint={lon:b[0],lat:b[1]}; }
+    delete r._mq;
+  });
+
+  const noDest=records.filter(r=>!r.makerPoint).length;
+  if(noDest) warnings.push(`${noDest} record${noDest>1?"s have":" has"} no manufacturer location — fill in makerLoc (or use a built-in maker name) to draw the supply line`);
+  return {filled, failed, down:!!coords._down};
+}
+
+/* ---------- file loading ---------- */
+function setLoading(on){
+  const b=document.getElementById("loadBtn");
+  b.disabled=on; b.style.opacity=on?0.6:1; b.style.pointerEvents=on?"none":"auto";
+}
 function handleFile(file){
   if(typeof XLSX==="undefined"){
     toast("Excel reader failed to load — check your internet connection","err"); return;
   }
   const reader=new FileReader();
-  reader.onerror=()=>toast("Couldn't read that file","err");
-  reader.onload=e=>{
+  reader.onerror=()=>{ setLoading(false); toast("Couldn't read that file","err"); };
+  reader.onload=async e=>{
     try{
       const wb=XLSX.read(new Uint8Array(e.target.result), {type:"array"});
-      const {records,warnings,sheetName}=recordsFromWorkbook(wb);
+      const {records,warnings}=recordsFromWorkbook(wb);
       if(!records.length){ toast("No data rows found in the file","err"); return; }
+      const geo=await geocodeRecords(records, warnings);   // fills missing coordinates
       applyRecords(records, file.name);
+
+      let msg=`Loaded ${records.length} records`;
+      if(geo.filled) msg+=` · located ${geo.filled} by name`;
+      if(geo.down) warnings.push("Geocoding service unavailable — map pins without coordinates were skipped");
+      else if(geo.failed) warnings.push(`Couldn't find ${geo.failed} place${geo.failed>1?"s":""} — those map pins were skipped`);
       if(warnings.length){
-        console.warn("Load warnings:\n"+warnings.join("\n"));
-        toast(`Loaded ${records.length} records · ${warnings.length} warning${warnings.length>1?"s":""} (see console)`,"");
+        console.warn("Load notes:\n"+warnings.join("\n"));
+        toast(msg+` · ${warnings.length} note${warnings.length>1?"s":""} (see console)`, geo.down?"err":"");
       }else{
-        toast(`Loaded ${records.length} records from "${sheetName}"`,"ok");
+        toast(msg,"ok");
       }
     }catch(err){
       console.error(err);
       toast("Could not load file: "+err.message,"err");
+    }finally{
+      setLoading(false);
     }
   };
+  setLoading(true);
   reader.readAsArrayBuffer(file);
 }
 
@@ -1826,6 +1953,9 @@ document.getElementById("fileInput").addEventListener("change",e=>{
 });
 
 /* ---- go ---- */
+/* the embedded sample doesn't pass through the loader, so give its records a
+   maker destination from the built-in table (keeps the default map unchanged) */
+RECORDS.forEach(r=>{ if(!r.makerPoint){ const b=MAKER_LOC[r.manufacturer]; r.makerPoint = b?{lon:b[0],lat:b[1]}:null; } });
 setSource(SAMPLE_NAME);
 populateCompanies();
 renderAll();
